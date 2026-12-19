@@ -19,8 +19,7 @@ const char topic_fan_state[] = "cmuembed/not_fan01/fan_state";
 const char topic_mode[]      = "cmuembed/not_fan01/mode";
 
 // ฝั่งรับคำสั่ง (Web Dashboard -> ESP32)
-const char topic_cmd_mode[]      = "cmuembed/not_fan01/cmd/mode";      // OFF, 50, 100, AUTO
-const char topic_cmd_threshold[] = "cmuembed/not_fan01/cmd/threshold"; // (เผื่อใช้ Slider ตั้งอุณหภูมิ)
+const char topic_cmd_mode[]  = "cmuembed/not_fan01/cmd/mode"; // OFF, 50, 100, AUTO
 
 WiFiClient net;
 MQTTClient client;
@@ -44,11 +43,11 @@ const int PWM_OFF  = 0;     // 0%
 const int PWM_MID  = 128;   // ~50%
 const int PWM_HIGH = 255;   // 100%
 
-// ===== เกณฑ์อุณหภูมิ AUTO Mode + Hysteresis 1°C (ปรับผ่านโค้ดหรือ Slider ได้) =====
-float tempMidOn   = 29.0; // > 29°C -> พัดลมหมุน 50%
-float tempMidOff  = 28.0; // < 28°C -> พัดลมปิด 0%
-float tempHighOn  = 34.0; // > 34°C -> พัดลมเร่ง 100%
-float tempHighOff = 33.0; // < 33°C -> พัดลมลดกลับ 50%
+// ===== เกณฑ์อุณหภูมิ AUTO Mode + Hysteresis 1°C (ปรับค่าตรงนี้ได้) =====
+const float TEMP_MID_ON   = 29.0; // > 29°C -> พัดลมหมุน 50%
+const float TEMP_MID_OFF  = 28.0; // < 28°C -> พัดลมปิด 0%
+const float TEMP_HIGH_ON  = 34.0; // > 34°C -> พัดลมเร่ง 100%
+const float TEMP_HIGH_OFF = 33.0; // < 33°C -> พัดลมลดกลับ 50%
 
 // ===== โหมดการทำงาน (ใช้ร่วมกันทั้งปุ่ม GPIO 25 และปุ่มบนเว็บ) =====
 const int MODE_AUTO       = 0; // อัตโนมัติตามอุณหภูมิ
@@ -59,13 +58,13 @@ const int MODE_MANUAL_OFF = 3; // ปิด 0%
 int controlMode = MODE_AUTO;
 
 // ===== ตั้งค่า Sampling Rate (20 Hz), Filter, Serial Monitor และ MQTT Publish =====
-const unsigned long SAMPLE_INTERVAL_MS      = 50;    // อ่าน NTC ทุก 50 ms
-const int FILTER_SIZE                       = 10;    // เฉลี่ย 10 ค่าล่าสุด
-const unsigned long PRINT_INTERVAL_MS       = 500;   // แสดงบน Serial Monitor ทุก 0.5 วินาที
-const unsigned long PUBLISH_INTERVAL_MS     = 1000;  // ส่งค่าขึ้น Dashboard ทุก 1 วินาที
-const unsigned long WIFI_LOG_INTERVAL_MS    = 2000;  // แจ้งสถานะ Wi-Fi ทุก 2 วินาทีตอนยังไม่ติด
-const unsigned long WIFI_RETRY_INTERVAL_MS  = 15000; // ลองเชื่อม Wi-Fi ใหม่ทุก 15 วินาที
-const unsigned long MQTT_RETRY_INTERVAL_MS  = 5000;  // ลองเชื่อม MQTT ใหม่ทุก 5 วินาที
+const unsigned long SAMPLE_INTERVAL_MS     = 50;    // อ่าน NTC ทุก 50 ms
+const int FILTER_SIZE                      = 10;    // เฉลี่ย 10 ค่าล่าสุด
+const unsigned long PRINT_INTERVAL_MS      = 500;   // แสดงบน Serial Monitor ทุก 0.5 วินาที
+const unsigned long PUBLISH_INTERVAL_MS    = 1000;  // ส่งค่าขึ้น Dashboard ทุก 1 วินาที
+const unsigned long WIFI_LOG_INTERVAL_MS   = 2000;  // แจ้งสถานะ Wi-Fi ทุก 2 วินาทีตอนยังไม่ติด
+const unsigned long WIFI_RETRY_INTERVAL_MS = 15000; // ลองเชื่อม Wi-Fi ใหม่ทุก 15 วินาที
+const unsigned long MQTT_RETRY_INTERVAL_MS = 5000;  // ลองเชื่อม MQTT ใหม่ทุก 5 วินาที
 
 float tempBuffer[FILTER_SIZE];
 int bufferIndex = 0;
@@ -73,21 +72,19 @@ int sampleCount = 0;
 float lastFilteredTemp = 0.0;
 bool hasValidTemp = false;
 
-unsigned long lastSampleTime   = 0;
-unsigned long lastPrintTime    = 0;
-unsigned long lastPublishTime  = 0;
-unsigned long lastWifiLogTime  = 0;
-unsigned long lastWifiRetry    = 0;
-unsigned long lastMqttRetry    = 0;
-bool wasWifiConnected   = false;
-bool mqttAttemptedOnce  = false;
+unsigned long lastSampleTime  = 0;
+unsigned long lastPrintTime   = 0;
+unsigned long lastPublishTime = 0;
+unsigned long lastWifiLogTime = 0;
+unsigned long lastWifiRetry   = 0;
+unsigned long lastMqttRetry   = 0;
+bool wasWifiConnected     = false;
+bool mqttAttemptedOnce    = false;
 bool needImmediatePublish = false;
 
 // ===== ตัวแปรพักคำสั่งจาก MQTT Callback (กัน Deadlock ใน MQTT.h) =====
 bool hasPendingModeCmd = false;
 String pendingModeCmd = "";
-bool hasPendingThresholdCmd = false;
-String pendingThresholdCmd = "";
 
 // ===== ตัวแปรปุ่มกด + Software Debounce =====
 int buttonState = HIGH;
@@ -148,21 +145,21 @@ void updateAutoFanControl(float tempC, unsigned long now) {
   int targetLevel = fanLevel;
 
   if (fanLevel == 0) {
-    if (tempC > tempHighOn) {
+    if (tempC > TEMP_HIGH_ON) {
       targetLevel = 2;
-    } else if (tempC > tempMidOn) {
+    } else if (tempC > TEMP_MID_ON) {
       targetLevel = 1;
     }
   } else if (fanLevel == 1) {
-    if (tempC < tempMidOff) {
+    if (tempC < TEMP_MID_OFF) {
       targetLevel = 0;
-    } else if (tempC > tempHighOn) {
+    } else if (tempC > TEMP_HIGH_ON) {
       targetLevel = 2;
     }
   } else if (fanLevel == 2) {
-    if (tempC < tempMidOff) {
+    if (tempC < TEMP_MID_OFF) {
       targetLevel = 0;
-    } else if (tempC < tempHighOff) {
+    } else if (tempC < TEMP_HIGH_OFF) {
       targetLevel = 1;
     }
   }
@@ -203,9 +200,6 @@ void messageReceived(String &topic, String &payload) {
   if (topic == topic_cmd_mode) {
     pendingModeCmd = cleanPayload;
     hasPendingModeCmd = true;
-  } else if (topic == topic_cmd_threshold) {
-    pendingThresholdCmd = cleanPayload;
-    hasPendingThresholdCmd = true;
   }
 }
 
@@ -241,36 +235,6 @@ void processPendingCommands(unsigned long now) {
     Serial.print(getModeText(controlMode));
     Serial.print(" | Fan: ");
     Serial.println(getFanLevelText(fanLevel));
-  }
-
-  if (hasPendingThresholdCmd) {
-    String cmd = pendingThresholdCmd;
-    hasPendingThresholdCmd = false;
-
-    float newMidOn = cmd.toFloat();
-    if (newMidOn >= 20.0 && newMidOn <= 45.0) {
-      tempMidOn   = newMidOn;
-      tempMidOff  = newMidOn - 1.0;
-      tempHighOn  = newMidOn + 5.0;
-      tempHighOff = newMidOn + 4.0;
-
-      Serial.print(">>> [MQTT] ปรับเกณฑ์อุณหภูมิใหม่: 50% > ");
-      Serial.print(tempMidOn, 1);
-      Serial.print(" C (ปิด < ");
-      Serial.print(tempMidOff, 1);
-      Serial.print(" C) | 100% > ");
-      Serial.print(tempHighOn, 1);
-      Serial.print(" C (ลด < ");
-      Serial.print(tempHighOff, 1);
-      Serial.println(" C)");
-
-      if (controlMode == MODE_AUTO && hasValidTemp && sampleCount == FILTER_SIZE) {
-        updateAutoFanControl(lastFilteredTemp, now);
-      }
-      needImmediatePublish = true;
-    } else {
-      Serial.println(">>> [MQTT] ค่า threshold ไม่อยู่ในช่วง 20-45 C: " + cmd);
-    }
   }
 }
 
@@ -320,7 +284,6 @@ void manageConnections(unsigned long now) {
       if (client.connect(mqtt_client_id)) {
         Serial.println(" สำเร็จ!");
         client.subscribe(topic_cmd_mode);
-        client.subscribe(topic_cmd_threshold);
         needImmediatePublish = true;
       } else {
         Serial.print(" ไม่สำเร็จ (error=");
@@ -383,4 +346,86 @@ void loop() {
   }
 
   // 4) อ่านค่าอุณหภูมิทุก 50 ms (20 Hz)
-  if (now - last
+  if (now - lastSampleTime >= SAMPLE_INTERVAL_MS) {
+    lastSampleTime = now;
+
+    uint32_t voutMv = analogReadMilliVolts(NTC_PIN);
+
+    // ตรวจสอบกรณีสายหลุดหรือลัดวงจร
+    if (voutMv < 200 || voutMv > 3050) {
+      hasValidTemp = false;
+      if (now - lastPrintTime >= PRINT_INTERVAL_MS) {
+        lastPrintTime = now;
+        Serial.print("Mode: ");
+        Serial.print(getModeText(controlMode));
+        Serial.print(" | Error: อ่านแรงดันผิดปกติ (");
+        Serial.print(voutMv);
+        Serial.print(" mV) | Fan: ");
+        Serial.println(getFanLevelText(fanLevel));
+      }
+    } else {
+      // วงจร: 3.3V -- [NTC 10kΩ] -- GPIO 34 -- [R 10kΩ] -- GND
+      float rNtc = SERIES_RESISTOR * ((VCC_MV / (float)voutMv) - 1.0);
+
+      // คำนวณอุณหภูมิ (°C) ด้วยสมการ Beta
+      float steinhart = log(rNtc / NTC_NOMINAL);
+      steinhart /= B_COEFFICIENT;
+      steinhart += 1.0 / (TEMP_NOMINAL + 273.15);
+      float rawTemp = (1.0 / steinhart) - 273.15;
+
+      // กรองสัญญาณด้วย Moving Average (เฉลี่ย 10 ค่าล่าสุด)
+      tempBuffer[bufferIndex] = rawTemp;
+      bufferIndex = (bufferIndex + 1) % FILTER_SIZE;
+      if (sampleCount < FILTER_SIZE) {
+        sampleCount++;
+      }
+
+      float sum = 0.0;
+      for (int i = 0; i < sampleCount; i++) {
+        sum += tempBuffer[i];
+      }
+      float filteredTemp = sum / sampleCount;
+      lastFilteredTemp = filteredTemp;
+      hasValidTemp = true;
+
+      // ตัดสินใจคุมพัดลมเฉพาะเมื่ออยู่ในโหมด AUTO และเก็บค่าครบ 10 ตัวอย่าง
+      if (sampleCount == FILTER_SIZE && controlMode == MODE_AUTO) {
+        int prevLevel = fanLevel;
+        updateAutoFanControl(filteredTemp, now);
+        if (fanLevel != prevLevel) {
+          Serial.print(">>> [AUTO] เปลี่ยนระดับพัดลม: ");
+          Serial.print(getFanLevelText(fanLevel));
+          Serial.print(" (Temp Avg = ");
+          Serial.print(filteredTemp, 2);
+          Serial.println(" C)");
+        }
+      }
+
+      // แสดงผลบน Serial Monitor ทุก 0.5 วินาที
+      if (now - lastPrintTime >= PRINT_INTERVAL_MS) {
+        lastPrintTime = now;
+        Serial.print("Mode: ");
+        Serial.print(getModeText(controlMode));
+        Serial.print(" | Vout: ");
+        Serial.print(voutMv);
+        Serial.print(" mV | R_NTC: ");
+        Serial.print(rNtc, 0);
+        Serial.print(" ohm | Temp Raw: ");
+        Serial.print(rawTemp, 2);
+        Serial.print(" C | Temp Avg(10): ");
+        Serial.print(filteredTemp, 2);
+        Serial.print(" C | Fan: ");
+        Serial.println(getFanLevelText(fanLevel));
+      }
+    }
+  }
+
+  // 5) ส่งค่าขึ้น Dashboard ทันทีที่สถานะเปลี่ยน หรือส่งตามรอบทุก 1 วินาที
+  if (client.connected() && (needImmediatePublish || (now - lastPublishTime >= PUBLISH_INTERVAL_MS))) {
+    needImmediatePublish = false;
+    lastPublishTime = now;
+    publishStatus();
+  }
+
+  delay(1);
+}
