@@ -1,0 +1,249 @@
+#include <math.h>
+
+// ===== กำหนดขาใช้งาน =====
+const int NTC_PIN    = 34; // ขา Analog อ่านแรงดันจากวงจรแบ่งแรงดัน NTC
+const int FAN_PIN    = 26; // ขา PWM ขับ MOSFET IRLZ44N (ผ่าน R 220 Ω)
+const int BUTTON_PIN = 25; // ปุ่มกดต่อลง GND (ใช้ INPUT_PULLUP ภายใน)
+
+// ===== พารามิเตอร์ NTC Thermistor 10kΩ =====
+const float SERIES_RESISTOR = 10000.0; // ตัวต้านทานคงที่ 10kΩ (ต่อลง GND)
+const float NTC_NOMINAL     = 10000.0; // ค่าความต้านทาน NTC ที่ 25°C
+const float TEMP_NOMINAL    = 25.0;    // อุณหภูมิอ้างอิง (°C)
+const float B_COEFFICIENT   = 3950.0;  // ค่า Beta (หากค่าเพี้ยนลองเปลี่ยนเป็น 3435.0)
+const float VCC_MV          = 3300.0;  // แรงดันไฟเลี้ยงจากขา 3V3 (mV)
+
+// ===== ตั้งค่า PWM พัดลม =====
+const int PWM_FREQ = 25000; // 25 kHz (ลดเสียงจี่)
+const int PWM_RES  = 8;     // ความละเอียด 8-bit (0 - 255)
+const int PWM_OFF  = 0;     // 0%
+const int PWM_MID  = 128;   // ~50%
+const int PWM_HIGH = 255;   // 100%
+
+// ===== เกณฑ์อุณหภูมิ AUTO Mode + Hysteresis 1°C (ปรับตัวเลขตรงนี้ได้) =====
+const float TEMP_MID_ON   = 29.0; // > 29°C -> พัดลมหมุน 50%
+const float TEMP_MID_OFF  = 28.0; // < 28°C -> พัดลมปิด 0%
+const float TEMP_HIGH_ON  = 34.0; // > 34°C -> พัดลมเร่ง 100%
+const float TEMP_HIGH_OFF = 33.0; // < 33°C -> พัดลมลดกลับ 50%
+
+// ===== โหมดการทำงาน (สลับด้วยปุ่มกด GPIO 25) =====
+const int MODE_AUTO       = 0; // อัตโนมัติตามอุณหภูมิ
+const int MODE_MANUAL_50  = 1; // กดครั้งที่ 1: เปิด 50%
+const int MODE_MANUAL_100 = 2; // กดครั้งที่ 2: เปิด 100%
+const int MODE_MANUAL_OFF = 3; // กดครั้งที่ 3: ปิด 0%
+
+int controlMode = MODE_AUTO;
+
+// ===== ตั้งค่า Sampling Rate (20 Hz), Filter และ Serial Monitor =====
+const unsigned long SAMPLE_INTERVAL_MS = 50;  // อ่านค่าทุก 50 ms
+const int FILTER_SIZE                  = 10;  // เฉลี่ย 10 ค่าล่าสุด
+const unsigned long PRINT_INTERVAL_MS  = 500; // แสดงบน Serial Monitor ทุก 0.5 วินาที
+
+float tempBuffer[FILTER_SIZE];
+int bufferIndex = 0;
+int sampleCount = 0;
+
+unsigned long lastSampleTime = 0;
+unsigned long lastPrintTime  = 0;
+
+// ===== ตัวแปรปุ่มกด + Software Debounce =====
+int buttonState = HIGH;
+int lastButtonReading = HIGH;
+unsigned long lastDebounceTime = 0;
+const unsigned long DEBOUNCE_MS = 50;
+
+// ===== ตัวแปรสถานะพัดลมและ Non-blocking Kick-start =====
+int fanLevel = 0; // 0 = 0%, 1 = 50%, 2 = 100%
+bool isKickStarting = false;
+unsigned long kickStartTime = 0;
+const unsigned long KICK_START_MS = 150; // กระตุ้น 100% สั้นๆ 150 ms ให้ใบพัดออกตัว
+
+int getTargetDuty(int level) {
+  if (level == 1) return PWM_MID;
+  if (level == 2) return PWM_HIGH;
+  return PWM_OFF;
+}
+
+const char* getModeText(int mode) {
+  if (mode == MODE_MANUAL_50)  return "MANUAL 50%";
+  if (mode == MODE_MANUAL_100) return "MANUAL 100%";
+  if (mode == MODE_MANUAL_OFF) return "MANUAL OFF";
+  return "AUTO";
+}
+
+const char* getFanLevelText(int level) {
+  if (level == 1) return "50% (MID)";
+  if (level == 2) return "100% (HIGH)";
+  return "0% (OFF)";
+}
+
+void setFanLevel(int newLevel, unsigned long now) {
+  int prevLevel = fanLevel;
+  fanLevel = newLevel;
+
+  if (fanLevel != prevLevel) {
+    if (prevLevel == 0 && fanLevel == 1) {
+      // Kick-start แบบ Non-blocking จาก 0% -> 50%
+      isKickStarting = true;
+      kickStartTime = now;
+      ledcWrite(FAN_PIN, PWM_HIGH);
+    } else {
+      isKickStarting = false;
+      ledcWrite(FAN_PIN, getTargetDuty(fanLevel));
+    }
+  }
+}
+
+void handleButtonPress(unsigned long now) {
+  // กดวนสถานะ: AUTO -> MANUAL 50% -> MANUAL 100% -> MANUAL OFF -> AUTO
+  controlMode = (controlMode + 1) % 4;
+
+  if (controlMode == MODE_MANUAL_50) {
+    setFanLevel(1, now);
+  } else if (controlMode == MODE_MANUAL_100) {
+    setFanLevel(2, now);
+  } else if (controlMode == MODE_MANUAL_OFF) {
+    setFanLevel(0, now);
+  }
+
+  Serial.print(">>> กดปุ่มเปลี่ยนโหมด: ");
+  Serial.print(getModeText(controlMode));
+  Serial.print(" | Fan: ");
+  Serial.println(controlMode == MODE_AUTO ? "ตามอุณหภูมิ" : getFanLevelText(fanLevel));
+}
+
+void updateAutoFanControl(float tempC, unsigned long now) {
+  int targetLevel = fanLevel;
+
+  if (fanLevel == 0) {
+    if (tempC > TEMP_HIGH_ON) {
+      targetLevel = 2;
+    } else if (tempC > TEMP_MID_ON) {
+      targetLevel = 1;
+    }
+  } else if (fanLevel == 1) {
+    if (tempC < TEMP_MID_OFF) {
+      targetLevel = 0;
+    } else if (tempC > TEMP_HIGH_ON) {
+      targetLevel = 2;
+    }
+  } else if (fanLevel == 2) {
+    if (tempC < TEMP_MID_OFF) {
+      targetLevel = 0;
+    } else if (tempC < TEMP_HIGH_OFF) {
+      targetLevel = 1;
+    }
+  }
+
+  setFanLevel(targetLevel, now);
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+  analogReadResolution(12);
+  analogSetPinAttenuation(NTC_PIN, ADC_11db);
+
+  // ตั้งค่า PWM (สำหรับ ESP32 Arduino Core 3.x)
+  ledcAttach(FAN_PIN, PWM_FREQ, PWM_RES);
+  ledcWrite(FAN_PIN, PWM_OFF);
+
+  Serial.println("=== Smart Thermal Fan: AUTO + Button (50% / 100% / OFF) ===");
+}
+
+void loop() {
+  unsigned long now = millis();
+
+  // 1) ตรวจสอบปุ่มกด GPIO 25 พร้อม Software Debounce 50 ms
+  int reading = digitalRead(BUTTON_PIN);
+  if (reading != lastButtonReading) {
+    lastDebounceTime = now;
+  }
+  if ((now - lastDebounceTime) > DEBOUNCE_MS) {
+    if (reading != buttonState) {
+      buttonState = reading;
+      if (buttonState == LOW) {
+        handleButtonPress(now);
+      }
+    }
+  }
+  lastButtonReading = reading;
+
+  // 2) จบช่วง Kick-start เมื่อครบ 150 ms แล้วลดลงมาที่ความเร็วเป้าหมาย
+  if (isKickStarting && (now - kickStartTime >= KICK_START_MS)) {
+    isKickStarting = false;
+    ledcWrite(FAN_PIN, getTargetDuty(fanLevel));
+  }
+
+  // 3) อ่านค่าอุณหภูมิทุก 50 ms (20 Hz)
+  if (now - lastSampleTime >= SAMPLE_INTERVAL_MS) {
+    lastSampleTime = now;
+
+    uint32_t voutMv = analogReadMilliVolts(NTC_PIN);
+
+    // ตรวจสอบกรณีสายหลุดหรือลัดวงจร (ปุ่มกดยังทำงานต่อได้ปกติ)
+    if (voutMv < 50 || voutMv > 3150) {
+      if (now - lastPrintTime >= PRINT_INTERVAL_MS) {
+        lastPrintTime = now;
+        Serial.print("Mode: ");
+        Serial.print(getModeText(controlMode));
+        Serial.print(" | Error: อ่านแรงดันผิดปกติ (");
+        Serial.print(voutMv);
+        Serial.print(" mV) | Fan: ");
+        Serial.println(getFanLevelText(fanLevel));
+      }
+      return;
+    }
+
+    // วงจร: 3.3V -- [NTC 10kΩ] -- GPIO 34 -- [R 10kΩ] -- GND
+    float rNtc = SERIES_RESISTOR * ((VCC_MV / (float)voutMv) - 1.0);
+
+    // คำนวณอุณหภูมิ (°C) ด้วยสมการ Beta
+    float steinhart = log(rNtc / NTC_NOMINAL);
+    steinhart /= B_COEFFICIENT;
+    steinhart += 1.0 / (TEMP_NOMINAL + 273.15);
+    float rawTemp = (1.0 / steinhart) - 273.15;
+
+    // กรองสัญญาณด้วย Moving Average (เฉลี่ย 10 ค่าล่าสุด)
+    tempBuffer[bufferIndex] = rawTemp;
+    bufferIndex = (bufferIndex + 1) % FILTER_SIZE;
+    if (sampleCount < FILTER_SIZE) {
+      sampleCount++;
+    }
+
+    float sum = 0.0;
+    for (int i = 0; i < sampleCount; i++) {
+      sum += tempBuffer[i];
+    }
+    float filteredTemp = sum / sampleCount;
+
+    // ตัดสินใจคุมพัดลมเฉพาะเมื่ออยู่ในโหมด AUTO และเก็บค่าครบ 10 ตัวอย่าง
+    if (sampleCount == FILTER_SIZE && controlMode == MODE_AUTO) {
+      int prevLevel = fanLevel;
+      updateAutoFanControl(filteredTemp, now);
+      if (fanLevel != prevLevel) {
+        Serial.print(">>> [AUTO] เปลี่ยนระดับพัดลม: ");
+        Serial.print(getFanLevelText(fanLevel));
+        Serial.print(" (Temp Avg = ");
+        Serial.print(filteredTemp, 2);
+        Serial.println(" C)");
+      }
+    }
+
+    // 4) แสดงผลบน Serial Monitor ทุก 0.5 วินาที
+    if (now - lastPrintTime >= PRINT_INTERVAL_MS) {
+      lastPrintTime = now;
+      Serial.print("Mode: ");
+      Serial.print(getModeText(controlMode));
+      Serial.print(" | Vout: ");
+      Serial.print(voutMv);
+      Serial.print(" mV | R_NTC: ");
+      Serial.print(rNtc, 0);
+      Serial.print(" ohm | Temp Raw: ");
+      Serial.print(rawTemp, 2);
+      Serial.print(" C | Temp Avg(10): ");
+      Serial.print(filteredTemp, 2);
+      Serial.print(" C | Fan: ");
+      Serial.println(getFanLevelText(fanLevel));
+    }
+  }
+}
