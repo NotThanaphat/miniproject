@@ -1,0 +1,386 @@
+#include <math.h>
+#include <WiFi.h>
+#include <MQTT.h>
+
+// ===== ตั้งค่า Wi-Fi (ต้องเป็นคลื่น 2.4 GHz) =====
+const char ssid[] = "NoT";
+const char pass[] = "not0980875695";
+
+// ===== ตั้งค่า MQTT Broker (ESP32 ใช้พอร์ต 1883) =====
+const char mqtt_broker[]    = "broker.hivemq.com";
+const int MQTT_PORT         = 1883;
+const char mqtt_client_id[] = "cmuembed_not_fan01_esp32"; // ห้ามซ้ำกับหน้าเว็บ
+
+// ===== MQTT Topics =====
+// ฝั่งแสดงผล (ESP32 -> Web Dashboard)
+const char topic_temp[]      = "cmuembed/not_fan01/temp";
+const char topic_fan_level[] = "cmuembed/not_fan01/fan_level";
+const char topic_fan_state[] = "cmuembed/not_fan01/fan_state";
+const char topic_mode[]      = "cmuembed/not_fan01/mode";
+
+// ฝั่งรับคำสั่ง (Web Dashboard -> ESP32)
+const char topic_cmd_mode[]      = "cmuembed/not_fan01/cmd/mode";      // OFF, 50, 100, AUTO
+const char topic_cmd_threshold[] = "cmuembed/not_fan01/cmd/threshold"; // (เผื่อใช้ Slider ตั้งอุณหภูมิ)
+
+WiFiClient net;
+MQTTClient client;
+
+// ===== กำหนดขาใช้งาน =====
+const int NTC_PIN    = 34; // ขา Analog อ่านแรงดันจากวงจรแบ่งแรงดัน NTC
+const int FAN_PIN    = 26; // ขา PWM ขับ MOSFET IRLZ44N (ผ่าน R 220 Ω)
+const int BUTTON_PIN = 25; // ปุ่มกดต่อลง GND (ใช้ INPUT_PULLUP ภายใน)
+
+// ===== พารามิเตอร์ NTC Thermistor 10kΩ =====
+const float SERIES_RESISTOR = 10000.0; // ตัวต้านทานคงที่ 10kΩ (ต่อลง GND)
+const float NTC_NOMINAL     = 10000.0; // ค่าความต้านทาน NTC ที่ 25°C
+const float TEMP_NOMINAL    = 25.0;    // อุณหภูมิอ้างอิง (°C)
+const float B_COEFFICIENT   = 3950.0;  // ค่า Beta (หากค่าเพี้ยนลองเปลี่ยนเป็น 3435.0)
+const float VCC_MV          = 3300.0;  // แรงดันไฟเลี้ยงจากขา 3V3 (mV)
+
+// ===== ตั้งค่า PWM พัดลม =====
+const int PWM_FREQ = 25000; // 25 kHz (ลดเสียงจี่)
+const int PWM_RES  = 8;     // ความละเอียด 8-bit (0 - 255)
+const int PWM_OFF  = 0;     // 0%
+const int PWM_MID  = 128;   // ~50%
+const int PWM_HIGH = 255;   // 100%
+
+// ===== เกณฑ์อุณหภูมิ AUTO Mode + Hysteresis 1°C (ปรับผ่านโค้ดหรือ Slider ได้) =====
+float tempMidOn   = 29.0; // > 29°C -> พัดลมหมุน 50%
+float tempMidOff  = 28.0; // < 28°C -> พัดลมปิด 0%
+float tempHighOn  = 34.0; // > 34°C -> พัดลมเร่ง 100%
+float tempHighOff = 33.0; // < 33°C -> พัดลมลดกลับ 50%
+
+// ===== โหมดการทำงาน (ใช้ร่วมกันทั้งปุ่ม GPIO 25 และปุ่มบนเว็บ) =====
+const int MODE_AUTO       = 0; // อัตโนมัติตามอุณหภูมิ
+const int MODE_MANUAL_50  = 1; // เปิด 50%
+const int MODE_MANUAL_100 = 2; // เปิด 100%
+const int MODE_MANUAL_OFF = 3; // ปิด 0%
+
+int controlMode = MODE_AUTO;
+
+// ===== ตั้งค่า Sampling Rate (20 Hz), Filter, Serial Monitor และ MQTT Publish =====
+const unsigned long SAMPLE_INTERVAL_MS      = 50;    // อ่าน NTC ทุก 50 ms
+const int FILTER_SIZE                       = 10;    // เฉลี่ย 10 ค่าล่าสุด
+const unsigned long PRINT_INTERVAL_MS       = 500;   // แสดงบน Serial Monitor ทุก 0.5 วินาที
+const unsigned long PUBLISH_INTERVAL_MS     = 1000;  // ส่งค่าขึ้น Dashboard ทุก 1 วินาที
+const unsigned long WIFI_LOG_INTERVAL_MS    = 2000;  // แจ้งสถานะ Wi-Fi ทุก 2 วินาทีตอนยังไม่ติด
+const unsigned long WIFI_RETRY_INTERVAL_MS  = 15000; // ลองเชื่อม Wi-Fi ใหม่ทุก 15 วินาที
+const unsigned long MQTT_RETRY_INTERVAL_MS  = 5000;  // ลองเชื่อม MQTT ใหม่ทุก 5 วินาที
+
+float tempBuffer[FILTER_SIZE];
+int bufferIndex = 0;
+int sampleCount = 0;
+float lastFilteredTemp = 0.0;
+bool hasValidTemp = false;
+
+unsigned long lastSampleTime   = 0;
+unsigned long lastPrintTime    = 0;
+unsigned long lastPublishTime  = 0;
+unsigned long lastWifiLogTime  = 0;
+unsigned long lastWifiRetry    = 0;
+unsigned long lastMqttRetry    = 0;
+bool wasWifiConnected   = false;
+bool mqttAttemptedOnce  = false;
+bool needImmediatePublish = false;
+
+// ===== ตัวแปรพักคำสั่งจาก MQTT Callback (กัน Deadlock ใน MQTT.h) =====
+bool hasPendingModeCmd = false;
+String pendingModeCmd = "";
+bool hasPendingThresholdCmd = false;
+String pendingThresholdCmd = "";
+
+// ===== ตัวแปรปุ่มกด + Software Debounce =====
+int buttonState = HIGH;
+int lastButtonReading = HIGH;
+unsigned long lastDebounceTime = 0;
+const unsigned long DEBOUNCE_MS = 50;
+
+// ===== ตัวแปรสถานะพัดลมและ Non-blocking Kick-start =====
+int fanLevel = 0; // 0 = 0%, 1 = 50%, 2 = 100%
+bool isKickStarting = false;
+unsigned long kickStartTime = 0;
+const unsigned long KICK_START_MS = 150; // กระตุ้น 100% สั้นๆ 150 ms ให้ใบพัดออกตัว
+
+int getTargetDuty(int level) {
+  if (level == 1) return PWM_MID;
+  if (level == 2) return PWM_HIGH;
+  return PWM_OFF;
+}
+
+int getFanPercent(int level) {
+  if (level == 1) return 50;
+  if (level == 2) return 100;
+  return 0;
+}
+
+const char* getModeText(int mode) {
+  if (mode == MODE_MANUAL_50)  return "MANUAL 50%";
+  if (mode == MODE_MANUAL_100) return "MANUAL 100%";
+  if (mode == MODE_MANUAL_OFF) return "MANUAL OFF";
+  return "AUTO";
+}
+
+const char* getFanLevelText(int level) {
+  if (level == 1) return "50% (MID)";
+  if (level == 2) return "100% (HIGH)";
+  return "0% (OFF)";
+}
+
+void setFanLevel(int newLevel, unsigned long now) {
+  int prevLevel = fanLevel;
+  fanLevel = newLevel;
+
+  if (fanLevel != prevLevel) {
+    if (prevLevel == 0 && fanLevel == 1) {
+      // Kick-start แบบ Non-blocking จาก 0% -> 50%
+      isKickStarting = true;
+      kickStartTime = now;
+      ledcWrite(FAN_PIN, PWM_HIGH);
+    } else {
+      isKickStarting = false;
+      ledcWrite(FAN_PIN, getTargetDuty(fanLevel));
+    }
+    needImmediatePublish = true;
+  }
+}
+
+void updateAutoFanControl(float tempC, unsigned long now) {
+  int targetLevel = fanLevel;
+
+  if (fanLevel == 0) {
+    if (tempC > tempHighOn) {
+      targetLevel = 2;
+    } else if (tempC > tempMidOn) {
+      targetLevel = 1;
+    }
+  } else if (fanLevel == 1) {
+    if (tempC < tempMidOff) {
+      targetLevel = 0;
+    } else if (tempC > tempHighOn) {
+      targetLevel = 2;
+    }
+  } else if (fanLevel == 2) {
+    if (tempC < tempMidOff) {
+      targetLevel = 0;
+    } else if (tempC < tempHighOff) {
+      targetLevel = 1;
+    }
+  }
+
+  setFanLevel(targetLevel, now);
+}
+
+void handleButtonPress(unsigned long now) {
+  // กดวนสถานะ: AUTO -> MANUAL 50% -> MANUAL 100% -> MANUAL OFF -> AUTO
+  controlMode = (controlMode + 1) % 4;
+
+  if (controlMode == MODE_MANUAL_50) {
+    setFanLevel(1, now);
+  } else if (controlMode == MODE_MANUAL_100) {
+    setFanLevel(2, now);
+  } else if (controlMode == MODE_MANUAL_OFF) {
+    setFanLevel(0, now);
+  } else if (controlMode == MODE_AUTO && hasValidTemp && sampleCount == FILTER_SIZE) {
+    updateAutoFanControl(lastFilteredTemp, now);
+  }
+
+  needImmediatePublish = true;
+
+  Serial.print(">>> กดปุ่มเปลี่ยนโหมด: ");
+  Serial.print(getModeText(controlMode));
+  Serial.print(" | Fan: ");
+  Serial.println(getFanLevelText(fanLevel));
+}
+
+// ===== รับข้อความจาก MQTT (ห้ามเรียก publish/subscribe ในฟังก์ชันนี้โดยตรง) =====
+void messageReceived(String &topic, String &payload) {
+  Serial.println("incoming: " + topic + " - " + payload);
+
+  String cleanPayload = payload;
+  cleanPayload.trim();
+  cleanPayload.toUpperCase();
+
+  if (topic == topic_cmd_mode) {
+    pendingModeCmd = cleanPayload;
+    hasPendingModeCmd = true;
+  } else if (topic == topic_cmd_threshold) {
+    pendingThresholdCmd = cleanPayload;
+    hasPendingThresholdCmd = true;
+  }
+}
+
+void processPendingCommands(unsigned long now) {
+  if (hasPendingModeCmd) {
+    String cmd = pendingModeCmd;
+    hasPendingModeCmd = false;
+
+    if (cmd == "AUTO") {
+      controlMode = MODE_AUTO;
+      if (hasValidTemp && sampleCount == FILTER_SIZE) {
+        updateAutoFanControl(lastFilteredTemp, now);
+      }
+      needImmediatePublish = true;
+    } else if (cmd == "50" || cmd == "50%") {
+      controlMode = MODE_MANUAL_50;
+      setFanLevel(1, now);
+      needImmediatePublish = true;
+    } else if (cmd == "100" || cmd == "100%") {
+      controlMode = MODE_MANUAL_100;
+      setFanLevel(2, now);
+      needImmediatePublish = true;
+    } else if (cmd == "OFF" || cmd == "0" || cmd == "0%") {
+      controlMode = MODE_MANUAL_OFF;
+      setFanLevel(0, now);
+      needImmediatePublish = true;
+    } else {
+      Serial.println(">>> [MQTT] ไม่รู้จักคำสั่งโหมด: " + cmd);
+      return;
+    }
+
+    Serial.print(">>> [MQTT] เปลี่ยนโหมดเป็น: ");
+    Serial.print(getModeText(controlMode));
+    Serial.print(" | Fan: ");
+    Serial.println(getFanLevelText(fanLevel));
+  }
+
+  if (hasPendingThresholdCmd) {
+    String cmd = pendingThresholdCmd;
+    hasPendingThresholdCmd = false;
+
+    float newMidOn = cmd.toFloat();
+    if (newMidOn >= 20.0 && newMidOn <= 45.0) {
+      tempMidOn   = newMidOn;
+      tempMidOff  = newMidOn - 1.0;
+      tempHighOn  = newMidOn + 5.0;
+      tempHighOff = newMidOn + 4.0;
+
+      Serial.print(">>> [MQTT] ปรับเกณฑ์อุณหภูมิใหม่: 50% > ");
+      Serial.print(tempMidOn, 1);
+      Serial.print(" C (ปิด < ");
+      Serial.print(tempMidOff, 1);
+      Serial.print(" C) | 100% > ");
+      Serial.print(tempHighOn, 1);
+      Serial.print(" C (ลด < ");
+      Serial.print(tempHighOff, 1);
+      Serial.println(" C)");
+
+      if (controlMode == MODE_AUTO && hasValidTemp && sampleCount == FILTER_SIZE) {
+        updateAutoFanControl(lastFilteredTemp, now);
+      }
+      needImmediatePublish = true;
+    } else {
+      Serial.println(">>> [MQTT] ค่า threshold ไม่อยู่ในช่วง 20-45 C: " + cmd);
+    }
+  }
+}
+
+void publishStatus() {
+  if (!client.connected()) return;
+
+  if (hasValidTemp && sampleCount > 0) {
+    client.publish(topic_temp, String(lastFilteredTemp, 2)); // ส่งตัวเลขล้วนไม่มีหน่วย
+  }
+  client.publish(topic_fan_level, String(getFanPercent(fanLevel)));
+  client.publish(topic_fan_state, fanLevel > 0 ? "ON" : "OFF");
+  client.publish(topic_mode, getModeText(controlMode));
+}
+
+void manageConnections(unsigned long now) {
+  if (WiFi.status() != WL_CONNECTED) {
+    wasWifiConnected = false;
+
+    if (now - lastWifiLogTime >= WIFI_LOG_INTERVAL_MS) {
+      lastWifiLogTime = now;
+      Serial.print("[WiFi] ยังไม่เชื่อมต่อ (status=");
+      Serial.print(WiFi.status());
+      Serial.println(")");
+    }
+    if (now - lastWifiRetry >= WIFI_RETRY_INTERVAL_MS) {
+      lastWifiRetry = now;
+      Serial.println("[WiFi] ลองเชื่อมต่อใหม่...");
+      WiFi.reconnect();
+    }
+    return;
+  }
+
+  if (!wasWifiConnected) {
+    wasWifiConnected = true;
+    mqttAttemptedOnce = false;
+    Serial.print("[WiFi] เชื่อมต่อสำเร็จ! IP: ");
+    Serial.println(WiFi.localIP());
+  }
+
+  client.loop();
+
+  if (!client.connected()) {
+    if (!mqttAttemptedOnce || (now - lastMqttRetry >= MQTT_RETRY_INTERVAL_MS)) {
+      mqttAttemptedOnce = true;
+      lastMqttRetry = now;
+      Serial.print("[MQTT] กำลังเชื่อมต่อไปที่ broker.hivemq.com...");
+      if (client.connect(mqtt_client_id)) {
+        Serial.println(" สำเร็จ!");
+        client.subscribe(topic_cmd_mode);
+        client.subscribe(topic_cmd_threshold);
+        needImmediatePublish = true;
+      } else {
+        Serial.print(" ไม่สำเร็จ (error=");
+        Serial.print((int)client.lastError());
+        Serial.println(")");
+      }
+    }
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+  analogReadResolution(12);
+  analogSetPinAttenuation(NTC_PIN, ADC_11db);
+
+  // ตั้งค่า PWM (สำหรับ ESP32 Arduino Core 3.x)
+  ledcAttach(FAN_PIN, PWM_FREQ, PWM_RES);
+  ledcWrite(FAN_PIN, PWM_OFF);
+
+  // เริ่มเชื่อมต่อ Wi-Fi แบบ Non-blocking
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(ssid, pass);
+  lastWifiRetry = millis();
+
+  // ตั้งค่า MQTT
+  client.begin(mqtt_broker, MQTT_PORT, net);
+  client.onMessage(messageReceived);
+
+  Serial.println("=== Smart Thermal Fan: AUTO + Button + MQTT ===");
+}
+
+void loop() {
+  unsigned long now = millis();
+
+  // 1) จัดการ Wi-Fi และ MQTT แบบ Non-blocking
+  manageConnections(now);
+  processPendingCommands(now);
+
+  // 2) ตรวจสอบปุ่มกด GPIO 25 พร้อม Software Debounce 50 ms
+  int reading = digitalRead(BUTTON_PIN);
+  if (reading != lastButtonReading) {
+    lastDebounceTime = now;
+  }
+  if ((now - lastDebounceTime) > DEBOUNCE_MS) {
+    if (reading != buttonState) {
+      buttonState = reading;
+      if (buttonState == LOW) {
+        handleButtonPress(now);
+      }
+    }
+  }
+  lastButtonReading = reading;
+
+  // 3) จบช่วง Kick-start เมื่อครบ 150 ms แล้วลดลงมาที่ความเร็วเป้าหมาย
+  if (isKickStarting && (now - kickStartTime >= KICK_START_MS)) {
+    isKickStarting = false;
+    ledcWrite(FAN_PIN, getTargetDuty(fanLevel));
+  }
+
+  // 4) อ่านค่าอุณหภูมิทุก 50 ms (20 Hz)
+  if (now - last
