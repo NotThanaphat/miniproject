@@ -40,14 +40,14 @@ const float VCC_MV          = 3300.0;  // แรงดันไฟเลี้�
 const int PWM_FREQ = 25000; // 25 kHz (ลดเสียงจี่)
 const int PWM_RES  = 8;     // ความละเอียด 8-bit (0 - 255)
 const int PWM_OFF  = 0;     // 0%
-const int PWM_MID  = 128;   // ~50%
+const int PWM_MID  = 165;   // ~50%
 const int PWM_HIGH = 255;   // 100%
 
 // ===== เกณฑ์อุณหภูมิ AUTO Mode + Hysteresis 1°C (ปรับค่าตรงนี้ได้) =====
-const float TEMP_MID_ON   = 29.0; // > 29°C -> พัดลมหมุน 50%
-const float TEMP_MID_OFF  = 28.0; // < 28°C -> พัดลมปิด 0%
-const float TEMP_HIGH_ON  = 34.0; // > 34°C -> พัดลมเร่ง 100%
-const float TEMP_HIGH_OFF = 33.0; // < 33°C -> พัดลมลดกลับ 50%
+const float TEMP_MID_ON   = 30.0; // > 29°C -> พัดลมหมุน 50%
+const float TEMP_MID_OFF  = 29.0; // < 28°C -> พัดลมปิด 0%
+const float TEMP_HIGH_ON  = 35.0; // > 34°C -> พัดลมเร่ง 100%
+const float TEMP_HIGH_OFF = 34.0; // < 33°C -> พัดลมลดกลับ 50%
 
 // ===== โหมดการทำงาน (ใช้ร่วมกันทั้งปุ่ม GPIO 25 และปุ่มบนเว็บ) =====
 const int MODE_AUTO       = 0; // อัตโนมัติตามอุณหภูมิ
